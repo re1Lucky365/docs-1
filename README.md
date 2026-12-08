@@ -1,3 +1,58 @@
+[package]
+name = "candle-grad-example"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+candle-core = "0.9.1"
+0.1.
+0.9.
+use candle_core::{Device, Result, Tensor, Var};
+
+fn main() -> Result<()> {
+    let device = Device::Cpu;
+
+    // Synthetic training data: true y = 3.0 * x + 2.0
+    let x = Tensor::new(&[1.0f32, 2.0, 3.0, 4.0], &device)?;
+    let target = Tensor::new(&[5.0f32, 8.0, 11.0, 14.0], &device)?;
+
+    // Learnable parameters wrapped in Var (mutable tensor storage)
+    let w = Var::new(0.0f32, &device)?;
+    let b = Var::new(0.0f32, &device)?;
+
+    let lr = 0.05f64;
+
+    for step in 0..=100 {
+        // Forward pass: w.as_tensor() participates in the autograd graph
+        let pred = (x.broadcast_mul(w.as_tensor())?)?.broadcast_add(b.as_tensor())?;
+        let diff = (&pred - &target)?;
+        let loss = diff.sqr()?.mean_all()?;
+
+        // Compute gradients with respect to all reachable Vars
+        let grads = loss.backward()?;
+
+        if step % 20 == 0 {
+            let loss_val = loss.to_scalar::<f32>()?;
+            let w_val = w.as_tensor().to_scalar::<f32>()?;
+            let b_val = b.as_tensor().to_scalar::<f32>()?;
+            println!(
+                "step {step:3}: loss={loss_val:.6}, w={w_val:.4}, b={b_val:.4}"
+            );
+        }
+
+        // Manual SGD update on the underlying Var tensors
+        if let Some(grad_w) = grads.get(&w) {
+            w.set(&w.as_tensor().sub(&(grad_w * lr)?)?)?;
+        }
+        if let Some(grad_b) = grads.get(&b) {
+            b.set(&b.as_tensor().sub(&(grad_b * lr)?)?)?;
+        }
+    }
+
+    Ok(())
+}
+3.
+2.
 version: '3.8'
 services:
   adpbetty-asset-engine:
