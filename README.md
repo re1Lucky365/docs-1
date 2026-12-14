@@ -1,3 +1,3233 @@
+Restrict everything full lockdown 
+args.check#!/usr/bin/env python3
+"""Prepend matching license and copyright headers to source files and skip licensed ones."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+DEFAULT_EXCLUDE_DIRS: set[str] = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+}
+
+EXTENSION_TO_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".ts": "c_style",
+    ".tsx": "c_style",
+    ".js": "c_style",
+    ".jsx": "c_style",
+    ".mjs": "c_style",
+    ".cjs": "c_style",
+}
+
+ALREADY_LICENSED_RE = re.compile(
+    r"(copyright\s+\(?c\)?|spdx-license-identifier|mit license|apache license|"
+    r"all rights reserved|proprietary and confidential|permission is hereby granted)",
+    re.IGNORECASE,
+)
+
+SHEBANG_RE = re.compile(r"^#!.*\n")
+SHELLCHECK_RE = re.compile(r"^(?:#\s*shellcheck\s+.*\n)+")
+GO_BUILD_TAG_RE = re.compile(r"^(?:(?://go:build\s+.*|//\s*\+build\s+.*)\n)+")
+
+
+def build_header_lines(license_type: str, year: int, holder: str) -> list[str]:
+    if license_type == "MIT":
+        return [
+            f"Copyright (c) {year} {holder}",
+            "SPDX-License-Identifier: MIT",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            'of this software and associated documentation files (the "Software"), to deal',
+            "in the Software without restriction, including without limitation the rights",
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+            "copies of the Software, subject to the following conditions above and in LICENSE.",
+        ]
+    if license_type == "Apache-2.0":
+        return [
+            f"Copyright {year} {holder}",
+            "SPDX-License-Identifier: Apache-2.0",
+            'Licensed under the Apache License, Version 2.0 (the "License");',
+            "you may not use this file except in compliance with the License.",
+            "You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0",
+        ]
+    return [
+        f"Copyright (c) {year} {holder}. All Rights Reserved.",
+        "SPDX-License-Identifier: LicenseRef-Proprietary-Commercial",
+        "PROPRIETARY AND CONFIDENTIAL. Unauthorized copying or distribution is prohibited.",
+    ]
+
+
+def format_header_for_language(language: str, header_lines: list[str]) -> str:
+    if language in ("python", "shell"):
+        commented = "\n".join(f"# {line}" if line else "#" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "go":
+        commented = "\n".join(f"// {line}" if line else "//" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "c_style":
+        body = "\n".join(f" * {line}" if line else " *" for line in header_lines)
+        return f"/**\n{body}\n */\n\n"
+    raise ValueError(f"Unsupported language family: {language}")
+
+
+def is_already_licensed(content: str, scan_prefix_chars: int = 2000) -> bool:
+    return bool(ALREADY_LICENSED_RE.search(content[:scan_prefix_chars]))
+
+
+def find_insertion_offset(content: str, language: str) -> int:
+    """Compute character offset after shebangs or Go build tags so directives remain valid."""
+    pos = 0
+    if content.startswith("\ufeff"):
+        pos = 1
+
+    rest = content[pos:]
+    if language in ("python", "shell"):
+        m_shebang = SHEBANG_RE.match(rest)
+        if m_shebang:
+            pos += m_shebang.end()
+            rest = content[pos:]
+        if language == "shell":
+            m_sc = SHELLCHECK_RE.match(rest)
+            if m_sc:
+                pos += m_sc.end()
+    elif language == "go":
+        m_build = GO_BUILD_TAG_RE.match(rest)
+        if m_build:
+            pos += m_build.end()
+
+    return pos
+
+
+def prepend_header_to_text(content: str, language: str, header_block: str) -> str:
+    idx = find_insertion_offset(content, language)
+    prefix = content[:idx]
+    suffix = content[idx:].lstrip("\r\n")
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    if suffix:
+        return f"{prefix}{header_block}{suffix}\n"
+    return f"{prefix}{header_block.rstrip()}\n"
+
+
+def iter_target_files(root: Path, exclude_dirs: set[str]) -> list[tuple[Path, str]]:
+    targets: list[tuple[Path, str]] = []
+    if root.is_file():
+        lang = EXTENSION_TO_LANGUAGE.get(root.suffix.lower())
+        return [(root, lang)] if lang else []
+
+    for dirpath, dirnames, filenames in os_walk_sorted(root, exclude_dirs):
+        _ = dirpath
+        dirnames[:] = [d for d in dirnames if d not in exclude_dirs and not (Path(dirpath) / d).is_symlink()]
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            lang = EXTENSION_TO_LANGUAGE.get(fpath.suffix.lower())
+            if lang:
+                targets.append((fpath, lang))
+    return targets
+
+
+def os_walk_sorted(root: Path, exclude_dirs: set[str]):
+    import os
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
+        yield current_root, dirs, files
+
+
+def process_directory(
+    root: Path,
+    license_type: str,
+    year: int,
+    holder: str,
+    exclude_dirs: set[str],
+    dry_run: bool = False,
+    check_only: bool = False,
+) -> tuple[int, int]:
+    header_lines = build_header_lines(license_type=license_type, year=year, holder=holder)
+    updated_count = 0
+    skipped_count = 0
+
+    for fpath, language in iter_target_files(root, exclude_dirs):
+        raw_content = fpath.read_text(encoding="utf-8")
+        if is_already_licensed(raw_content):
+            skipped_count += 1
+            print(f"[SKIP] Already licensed: {fpath}")
+            continue
+
+        header_block = format_header_for_language(language, header_lines)
+        new_content = prepend_header_to_text(raw_content, language, header_block)
+        updated_count += 1
+
+        if dry_run or check_only:
+            mode_label = "CHECK" if check_only else "DRY-RUN"
+            print(f"[{mode_label}] Missing header: {fpath}")
+        else:
+            fpath.write_text(new_content, encoding="utf-8")
+            print(f"[UPDATED] Prepended {license_type} header: {fpath}")
+
+    return updated_count, skipped_count
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prepend license/copyright headers to Python, Go, shell, and JS/TS files."
+    )
+    parser.add_argument("root", type=Path, help="Target file or repository directory")
+    parser.add_argument(
+        "--license",
+        choices=["MIT", "Apache-2.0", "Proprietary-Commercial"],
+        default="MIT",
+        help="License header profile",
+    )
+    parser.add_argument("--year", type=int, default=2026, help="Copyright year")
+    parser.add_argument(
+        "--holder",
+        default="Robert Edward Evans / WK Precision Enterprise LLC",
+        help="Copyright / rights holder",
+    )
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        help="Additional directory name to exclude (repeatable)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with code 1 if any target files lack a license header",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not args.root.exists():
+        print(f"Error: path does not exist: {args.root}", file=sys.stderr)
+        return 1
+
+    excludes = set(DEFAULT_EXCLUDE_DIRS) | set(args.exclude_dir)
+    updated, skipped = process_directory(
+        root=args.root,
+        license_type=args.license,
+        year=args.year,
+        holder=args.holder,
+        exclude_dirs=excludes,
+        dry_run=args.dry_run,
+        check_only=args.check,
+    )
+    print(f"Summary: updated={updated}, skipped={skipped}")
+    if args.check and updated > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+0#!/usr/bin/env python3
+"""Master tracker for files, archives, Git repositories, SHA-256 hashes, and baseline drift."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MANIFEST_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_archive(path: Path) -> list[dict]:
+    entries: list[dict] = []
+    lower = path.name.lower()
+    try:
+        if lower.endswith(".zip") and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    raw = zf.read(info.filename)
+                    entries.append({
+                        "member": info.filename,
+                        "size": info.file_size,
+                        "sha256": sha256_bytes(raw),
+                    })
+        elif lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")) and tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    extracted = tf.extractfile(member)
+                    raw = extracted.read() if extracted else b""
+                    entries.append({
+                        "member": member.name,
+                        "size": member.size,
+                        "sha256": sha256_bytes(raw),
+                    })
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        entries.append({"member": "<error>", "error": str(exc)})
+    return entries
+
+
+def git_repo_info(repo_dir: Path) -> dict | None:
+    if not (repo_dir / ".git").exists():
+        return None
+    info: dict = {
+        "repo_path": str(repo_dir),
+        "head": "",
+        "branch": "",
+        "dirty": False,
+        "unreachable_objects": 0,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if head.returncode == 0:
+            info["head"] = head.stdout.strip()
+
+        branch = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if branch.returncode == 0:
+            info["branch"] = branch.stdout.strip()
+
+        status = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if status.returncode == 0:
+            info["dirty"] = bool(status.stdout.strip())
+
+        fsck = subprocess.run(
+            ["git", "-C", str(repo_dir), "fsck", "--unreachable", "--dangling", "--no-reflogs"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        if fsck.returncode == 0:
+            info["unreachable_objects"] = sum(
+                1 for line in fsck.stdout.splitlines() if line.startswith(("unreachable ", "dangling "))
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["git_error"] = str(exc)
+    return info
+
+
+def collect_records(root: Path, out_dir: Path, exclude_dirs: set[str]) -> list[dict]:
+    records: list[dict] = []
+    out_resolved = out_dir.resolve()
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current_root)
+        current_resolved = current_path.resolve()
+
+        if current_resolved == out_resolved or out_resolved in current_resolved.parents:
+            dirs[:] = []
+            continue
+
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in exclude_dirs and not (current_path / d).is_symlink()
+        )
+
+        git_meta = git_repo_info(current_path)
+        if git_meta is not None:
+            git_payload = json.dumps(git_meta, sort_keys=True)
+            records.append({
+                "record_id": sha256_bytes(f"git:{current_path}:{git_meta.get('head','')}".encode()),
+                "kind": "git_repo",
+                "path": str(current_path),
+                "size": 0,
+                "sha256": sha256_bytes(git_payload.encode()),
+                "archive_count": 0,
+                "meta_json": git_payload,
+            })
+
+        for fname in sorted(files):
+            fpath = current_path / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                st = fpath.lstat()
+                digest = sha256_file(fpath)
+            except OSError as exc:
+                records.append({
+                    "record_id": sha256_bytes(f"err:{fpath}:{exc}".encode()),
+                    "kind": "file_error",
+                    "path": str(fpath),
+                    "size": 0,
+                    "sha256": "",
+                    "archive_count": 0,
+                    "meta_json": json.dumps({"error": str(exc)}, sort_keys=True),
+                })
+                continue
+
+            archive_entries = inspect_archive(fpath)
+            kind = "archive" if archive_entries else "file"
+            meta = {
+                "mode": oct(st.st_mode & 0o7777),
+                "mtime_ns": st.st_mtime_ns,
+                "archive_entries": archive_entries,
+            }
+            records.append({
+                "record_id": sha256_bytes(f"{kind}:{fpath}:{digest}".encode()),
+                "kind": kind,
+                "path": str(fpath),
+                "size": st.st_size,
+                "sha256": digest,
+                "archive_count": len(archive_entries),
+                "meta_json": json.dumps(meta, sort_keys=True),
+            })
+
+    return records
+
+
+def load_baseline_entries(baseline_path: Path, root: Path) -> list[dict]:
+    """Load expected items from a SHA-256 manifest or CSV file."""
+    if not baseline_path.is_file():
+        raise FileNotFoundError(f"Baseline file does not exist: {baseline_path}")
+
+    entries: list[dict] = []
+    if baseline_path.suffix.lower() == ".csv":
+        with baseline_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for idx, row in enumerate(reader, start=1):
+                clean_row = {k.strip(): (v or "").strip() for k, v in row.items() if k}
+                digest = (
+                    clean_row.get("sha256")
+                    or clean_row.get("sha256_digest")
+                    or clean_row.get("expected_sha256")
+                    or ""
+                ).lower()
+                raw_path = (
+                    clean_row.get("path")
+                    or clean_row.get("file_path")
+                    or clean_row.get("identifier")
+                    or clean_row.get("rule_id")
+                    or f"csv_row_{idx}"
+                )
+                resolved_path = str((root / raw_path).resolve()) if not Path(raw_path).is_absolute() else str(Path(raw_path).resolve())
+                entries.append({
+                    "source_ref": raw_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest if SHA256_RE.match(digest) else "",
+                })
+    else:
+        for line_no, raw_line in enumerate(baseline_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = MANIFEST_LINE_RE.match(line)
+            if match:
+                digest, rel_path = match.group(1).lower(), match.group(2).strip()
+                resolved_path = str((root / rel_path).resolve()) if not Path(rel_path).is_absolute() else str(Path(rel_path).resolve())
+                entries.append({
+                    "source_ref": rel_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest,
+                })
+            else:
+                entries.append({
+                    "source_ref": f"manifest_line_{line_no}",
+                    "resolved_path": "",
+                    "expected_sha256": "",
+                    "parse_error": f"Unrecognized manifest line: {line}",
+                })
+    return entries
+
+
+def compare_against_baseline(records: list[dict], baseline_entries: list[dict], root: Path) -> list[dict]:
+    """Return drift records for missing or digest-changed items."""
+    by_resolved_path: dict[str, dict] = {}
+    by_basename: dict[str, list[dict]] = {}
+    all_observed_digests: set[str] = set()
+
+    for rec in records:
+        if rec.get("kind") not in ("file", "archive"):
+            continue
+        p = Path(rec["path"])
+        resolved = str(p.resolve())
+        by_resolved_path[resolved] = rec
+        by_basename.setdefault(p.name, []).append(rec)
+        if rec.get("sha256"):
+            all_observed_digests.add(rec["sha256"].lower())
+
+    drift_events: list[dict] = []
+    seen_events: set[tuple[str, str, str]] = set()
+
+    for item in baseline_entries:
+        source_ref = item["source_ref"]
+        expected_sha = item.get("expected_sha256", "")
+        resolved_path = item.get("resolved_path", "")
+
+        matched_rec = by_resolved_path.get(resolved_path) if resolved_path else None
+        if matched_rec is None and source_ref:
+            candidates = by_basename.get(Path(source_ref).name, [])
+            if len(candidates) == 1:
+                matched_rec = candidates[0]
+
+        if matched_rec is None:
+            # If expected_sha exists anywhere in indexed files, treat as moved/present; otherwise missing
+            if expected_sha and expected_sha in all_observed_digests:
+                continue
+            event_key = ("missing", source_ref, expected_sha)
+            if event_key not in seen_events:
+                seen_events.add(event_key)
+                drift_events.append({
+                    "event_id": sha256_bytes(f"missing:{source_ref}:{expected_sha}".encode()),
+                    "status": "missing",
+                    "source_ref": source_ref,
+                    "observed_path": matched_rec["path"] if matched_rec else "",
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": "",
+                    "detail": item.get("parse_error", "Target item not found in indexed files"),
+                })
+        else:
+            actual_sha = (matched_rec.get("sha256") or "").lower()
+            if expected_sha and actual_sha != expected_sha:
+                event_key = ("changed", matched_rec["path"], f"{expected_sha}->{actual_sha}")
+                if event_key not in seen_events:
+                    seen_events.add(event_key)
+                    drift_events.append({
+                        "event_id": sha256_bytes(f"changed:{matched_rec['path']}:{expected_sha}:{actual_sha}".encode()),
+                        "status": "changed",
+                        "source_ref": source_ref,
+                        "observed_path": matched_rec["path"],
+                        "expected_sha256": expected_sha,
+                        "actual_sha25Restrict everything full lockdown 
+args.check#!/usr/bin/env python3
+"""Prepend matching license and copyright headers to source files and skip licensed ones."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+DEFAULT_EXCLUDE_DIRS: set[str] = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+}
+
+EXTENSION_TO_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".ts": "c_style",
+    ".tsx": "c_style",
+    ".js": "c_style",
+    ".jsx": "c_style",
+    ".mjs": "c_style",
+    ".cjs": "c_style",
+}
+
+ALREADY_LICENSED_RE = re.compile(
+    r"(copyright\s+\(?c\)?|spdx-license-identifier|mit license|apache license|"
+    r"all rights reserved|proprietary and confidential|permission is hereby granted)",
+    re.IGNORECASE,
+)
+
+SHEBANG_RE = re.compile(r"^#!.*\n")
+SHELLCHECK_RE = re.compile(r"^(?:#\s*shellcheck\s+.*\n)+")
+GO_BUILD_TAG_RE = re.compile(r"^(?:(?://go:build\s+.*|//\s*\+build\s+.*)\n)+")
+
+
+def build_header_lines(license_type: str, year: int, holder: str) -> list[str]:
+    if license_type == "MIT":
+        return [
+            f"Copyright (c) {year} {holder}",
+            "SPDX-License-Identifier: MIT",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            'of this software and associated documentation files (the "Software"), to deal',
+            "in the Software without restriction, including without limitation the rights",
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+            "copies of the Software, subject to the following conditions above and in LICENSE.",
+        ]
+    if license_type == "Apache-2.0":
+        return [
+            f"Copyright {year} {holder}",
+            "SPDX-License-Identifier: Apache-2.0",
+            'Licensed under the Apache License, Version 2.0 (the "License");',
+            "you may not use this file except in compliance with the License.",
+            "You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0",
+        ]
+    return [
+        f"Copyright (c) {year} {holder}. All Rights Reserved.",
+        "SPDX-License-Identifier: LicenseRef-Proprietary-Commercial",
+        "PROPRIETARY AND CONFIDENTIAL. Unauthorized copying or distribution is prohibited.",
+    ]
+
+
+def format_header_for_language(language: str, header_lines: list[str]) -> str:
+    if language in ("python", "shell"):
+        commented = "\n".join(f"# {line}" if line else "#" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "go":
+        commented = "\n".join(f"// {line}" if line else "//" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "c_style":
+        body = "\n".join(f" * {line}" if line else " *" for line in header_lines)
+        return f"/**\n{body}\n */\n\n"
+    raise ValueError(f"Unsupported language family: {language}")
+
+
+def is_already_licensed(content: str, scan_prefix_chars: int = 2000) -> bool:
+    return bool(ALREADY_LICENSED_RE.search(content[:scan_prefix_chars]))
+
+
+def find_insertion_offset(content: str, language: str) -> int:
+    """Compute character offset after shebangs or Go build tags so directives remain valid."""
+    pos = 0
+    if content.startswith("\ufeff"):
+        pos = 1
+
+    rest = content[pos:]
+    if language in ("python", "shell"):
+        m_shebang = SHEBANG_RE.match(rest)
+        if m_shebang:
+            pos += m_shebang.end()
+            rest = content[pos:]
+        if language == "shell":
+            m_sc = SHELLCHECK_RE.match(rest)
+            if m_sc:
+                pos += m_sc.end()
+    elif language == "go":
+        m_build = GO_BUILD_TAG_RE.match(rest)
+        if m_build:
+            pos += m_build.end()
+
+    return pos
+
+
+def prepend_header_to_text(content: str, language: str, header_block: str) -> str:
+    idx = find_insertion_offset(content, language)
+    prefix = content[:idx]
+    suffix = content[idx:].lstrip("\r\n")
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    if suffix:
+        return f"{prefix}{header_block}{suffix}\n"
+    return f"{prefix}{header_block.rstrip()}\n"
+
+
+def iter_target_files(root: Path, exclude_dirs: set[str]) -> list[tuple[Path, str]]:
+    targets: list[tuple[Path, str]] = []
+    if root.is_file():
+        lang = EXTENSION_TO_LANGUAGE.get(root.suffix.lower())
+        return [(root, lang)] if lang else []
+
+    for dirpath, dirnames, filenames in os_walk_sorted(root, exclude_dirs):
+        _ = dirpath
+        dirnames[:] = [d for d in dirnames if d not in exclude_dirs and not (Path(dirpath) / d).is_symlink()]
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            lang = EXTENSION_TO_LANGUAGE.get(fpath.suffix.lower())
+            if lang:
+                targets.append((fpath, lang))
+    return targets
+
+
+def os_walk_sorted(root: Path, exclude_dirs: set[str]):
+    import os
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
+        yield current_root, dirs, files
+
+
+def process_directory(
+    root: Path,
+    license_type: str,
+    year: int,
+    holder: str,
+    exclude_dirs: set[str],
+    dry_run: bool = False,
+    check_only: bool = False,
+) -> tuple[int, int]:
+    header_lines = build_header_lines(license_type=license_type, year=year, holder=holder)
+    updated_count = 0
+    skipped_count = 0
+
+    for fpath, language in iter_target_files(root, exclude_dirs):
+        raw_content = fpath.read_text(encoding="utf-8")
+        if is_already_licensed(raw_content):
+            skipped_count += 1
+            print(f"[SKIP] Already licensed: {fpath}")
+            continue
+
+        header_block = format_header_for_language(language, header_lines)
+        new_content = prepend_header_to_text(raw_content, language, header_block)
+        updated_count += 1
+
+        if dry_run or check_only:
+            mode_label = "CHECK" if check_only else "DRY-RUN"
+            print(f"[{mode_label}] Missing header: {fpath}")
+        else:
+            fpath.write_text(new_content, encoding="utf-8")
+            print(f"[UPDATED] Prepended {license_type} header: {fpath}")
+
+    return updated_count, skipped_count
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prepend license/copyright headers to Python, Go, shell, and JS/TS files."
+    )
+    parser.add_argument("root", type=Path, help="Target file or repository directory")
+    parser.add_argument(
+        "--license",
+        choices=["MIT", "Apache-2.0", "Proprietary-Commercial"],
+        default="MIT",
+        help="License header profile",
+    )
+    parser.add_argument("--year", type=int, default=2026, help="Copyright year")
+    parser.add_argument(
+        "--holder",
+        default="Robert Edward Evans / WK Precision Enterprise LLC",
+        help="Copyright / rights holder",
+    )
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        help="Additional directory name to exclude (repeatable)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with code 1 if any target files lack a license header",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not args.root.exists():
+        print(f"Error: path does not exist: {args.root}", file=sys.stderr)
+        return 1
+
+    excludes = set(DEFAULT_EXCLUDE_DIRS) | set(args.exclude_dir)
+    updated, skipped = process_directory(
+        root=args.root,
+        license_type=args.license,
+        year=args.year,
+        holder=args.holder,
+        exclude_dirs=excludes,
+        dry_run=args.dry_run,
+        check_only=args.check,
+    )
+    print(f"Summary: updated={updated}, skipped={skipped}")
+    if args.check and updated > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+0#!/usr/bin/env python3
+"""Master tracker for files, archives, Git repositories, SHA-256 hashes, and baseline drift."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MANIFEST_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_archive(path: Path) -> list[dict]:
+    entries: list[dict] = []
+    lower = path.name.lower()
+    try:
+        if lower.endswith(".zip") and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    raw = zf.read(info.filename)
+                    entries.append({
+                        "member": info.filename,
+                        "size": info.file_size,
+                        "sha256": sha256_bytes(raw),
+                    })
+        elif lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")) and tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    extracted = tf.extractfile(member)
+                    raw = extracted.read() if extracted else b""
+                    entries.append({
+                        "member": member.name,
+                        "size": member.size,
+                        "sha256": sha256_bytes(raw),
+                    })
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        entries.append({"member": "<error>", "error": str(exc)})
+    return entries
+
+
+def git_repo_info(repo_dir: Path) -> dict | None:
+    if not (repo_dir / ".git").exists():
+        return None
+    info: dict = {
+        "repo_path": str(repo_dir),
+        "head": "",
+        "branch": "",
+        "dirty": False,
+        "unreachable_objects": 0,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if head.returncode == 0:
+            info["head"] = head.stdout.strip()
+
+        branch = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if branch.returncode == 0:
+            info["branch"] = branch.stdout.strip()
+
+        status = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if status.returncode == 0:
+            info["dirty"] = bool(status.stdout.strip())
+
+        fsck = subprocess.run(
+            ["git", "-C", str(repo_dir), "fsck", "--unreachable", "--dangling", "--no-reflogs"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        if fsck.returncode == 0:
+            info["unreachable_objects"] = sum(
+                1 for line in fsck.stdout.splitlines() if line.startswith(("unreachable ", "dangling "))
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["git_error"] = str(exc)
+    return info
+
+
+def collect_records(root: Path, out_dir: Path, exclude_dirs: set[str]) -> list[dict]:
+    records: list[dict] = []
+    out_resolved = out_dir.resolve()
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current_root)
+        current_resolved = current_path.resolve()
+
+        if current_resolved == out_resolved or out_resolved in current_resolved.parents:
+            dirs[:] = []
+            continue
+
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in exclude_dirs and not (current_path / d).is_symlink()
+        )
+
+        git_meta = git_repo_info(current_path)
+        if git_meta is not None:
+            git_payload = json.dumps(git_meta, sort_keys=True)
+            records.append({
+                "record_id": sha256_bytes(f"git:{current_path}:{git_meta.get('head','')}".encode()),
+                "kind": "git_repo",
+                "path": str(current_path),
+                "size": 0,
+                "sha256": sha256_bytes(git_payload.encode()),
+                "archive_count": 0,
+                "meta_json": git_payload,
+            })
+
+        for fname in sorted(files):
+            fpath = current_path / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                st = fpath.lstat()
+                digest = sha256_file(fpath)
+            except OSError as exc:
+                records.append({
+                    "record_id": sha256_bytes(f"err:{fpath}:{exc}".encode()),
+                    "kind": "file_error",
+                    "path": str(fpath),
+                    "size": 0,
+                    "sha256": "",
+                    "archive_count": 0,
+                    "meta_json": json.dumps({"error": str(exc)}, sort_keys=True),
+                })
+                continue
+
+            archive_entries = inspect_archive(fpath)
+            kind = "archive" if archive_entries else "file"
+            meta = {
+                "mode": oct(st.st_mode & 0o7777),
+                "mtime_ns": st.st_mtime_ns,
+                "archive_entries": archive_entries,
+            }
+            records.append({
+                "record_id": sha256_bytes(f"{kind}:{fpath}:{digest}".encode()),
+                "kind": kind,
+                "path": str(fpath),
+                "size": st.st_size,
+                "sha256": digest,
+                "archive_count": len(archive_entries),
+                "meta_json": json.dumps(meta, sort_keys=True),
+            })
+
+    return records
+
+
+def load_baseline_entries(baseline_path: Path, root: Path) -> list[dict]:
+    """Load expected items from a SHA-256 manifest or CSV file."""
+    if not baseline_path.is_file():
+        raise FileNotFoundError(f"Baseline file does not exist: {baseline_path}")
+
+    entries: list[dict] = []
+    if baseline_path.suffix.lower() == ".csv":
+        with baseline_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for idx, row in enumerate(reader, start=1):
+                clean_row = {k.strip(): (v or "").strip() for k, v in row.items() if k}
+                digest = (
+                    clean_row.get("sha256")
+                    or clean_row.get("sha256_digest")
+                    or clean_row.get("expected_sha256")
+                    or ""
+                ).lower()
+                raw_path = (
+                    clean_row.get("path")
+                    or clean_row.get("file_path")
+                    or clean_row.get("identifier")
+                    or clean_row.get("rule_id")
+                    or f"csv_row_{idx}"
+                )
+                resolved_path = str((root / raw_path).resolve()) if not Path(raw_path).is_absolute() else str(Path(raw_path).resolve())
+                entries.append({
+                    "source_ref": raw_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest if SHA256_RE.match(digest) else "",
+                })
+    else:
+        for line_no, raw_line in enumerate(baseline_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = MANIFEST_LINE_RE.match(line)
+            if match:
+                digest, rel_path = match.group(1).lower(), match.group(2).strip()
+                resolved_path = str((root / rel_path).resolve()) if not Path(rel_path).is_absolute() else str(Path(rel_path).resolve())
+                entries.append({
+                    "source_ref": rel_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest,
+                })
+            else:
+                entries.append({
+                    "source_ref": f"manifest_line_{line_no}",
+                    "resolved_path": "",
+                    "expected_sha256": "",
+                    "parse_error": f"Unrecognized manifest line: {line}",
+                })
+    return entries
+
+
+def compare_against_baseline(records: list[dict], baseline_entries: list[dict], root: Path) -> list[dict]:
+    """Return drift records for missing or digest-changed items."""
+    by_resolved_path: dict[str, dict] = {}
+    by_basename: dict[str, list[dict]] = {}
+    all_observed_digests: set[str] = set()
+
+    for rec in records:
+        if rec.get("kind") not in ("file", "archive"):
+            continue
+        p = Path(rec["path"])
+        resolved = str(p.resolve())
+        by_resolved_path[resolved] = rec
+        by_basename.setdefault(p.name, []).append(rec)
+        if rec.get("sha256"):
+            all_observed_digests.add(rec["sha256"].lower())
+
+    drift_events: list[dict] = []
+    seen_events: set[tuple[str, str, str]] = set()
+
+    for item in baseline_entries:
+        source_ref = item["source_ref"]
+        expected_sha = item.get("expected_sha256", "")
+        resolved_path = item.get("resolved_path", "")
+
+        matched_rec = by_resolved_path.get(resolved_path) if resolved_path else None
+        if matched_rec is None and source_ref:
+            candidates = by_basename.get(Path(source_ref).name, [])
+            if len(candidates) == 1:
+                matched_rec = candidates[0]
+
+        if matched_rec is None:
+            # If expected_sha exists anywhere in indexed files, treat as moved/present; otherwise missing
+            if expected_sha and expected_sha in all_observed_digests:
+                continue
+            event_key = ("missing", source_ref, expected_sha)
+            if event_key not in seen_events:
+                seen_events.add(event_key)
+                drift_events.append({
+                    "event_id": sha256_bytes(f"missing:{source_ref}:{expected_sha}".encode()),
+                    "status": "missing",
+                    "source_ref": source_ref,
+                    "observed_path": matched_rec["path"] if matched_rec else "",
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": "",
+                    "detail": item.get("parse_error", "Target item not found in indexed files"),
+                })
+        else:
+            actual_sha = (matched_rec.get("sha256") or "").lower()
+            if expected_sha and actual_sha != expected_sha:
+                event_key = ("changed", matched_rec["path"], f"{expected_sha}->{actual_sha}")
+                if event_key not in seen_events:
+                    seen_events.add(event_key)
+                    drift_events.append({
+                        "event_id": sha256_bytes(f"changed:{matched_rec['path']}:{expected_sha}:{actual_sha}".encode()),
+                        "status": "changed",
+                        "source_ref": source_ref,
+                        "observed_path": matched_rec["path"],
+                        "expected_sha256": expected_sha,
+                        "actual_sha250head.returncode1args.checkbranch.returncodestatus.returncodefsck.returncodeadpbetty-pipeline.servicebatch_001.jsonl1734139200# 1. Stage a sample JSONL batch and generate its inbox manifest
+printf '{"source":"node-1","event":"sync","ts":1734139200}\n' | sudo tee /srv/adpbetty/inbox/batch_001.jsonl >/dev/null
+(cd /srv/adpbetty/inbox && sudo sh -c 'sha256sum batch_001.jsonl > MANIFEST.sha256')
+
+# 2. Trigger the hardened offline service
+sudo systemctl start adpbetty-pipeline.service
+
+# 3. Verify output manifest checksums in /srv/adpbetty/out
+(cd /srv/adpbetty/out && sha256sum -c MANIFEST.sha256)
+sudo systemctl daemon-reload
+sudo systemctl enable --now adpbetty-pipeline.timer
+systemctl list-timers adpbetty-pipeline.timer
+[Unit]
+Description=Scheduled Offline Run for adpBetty Data Pipeline
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+Unit=adpbetty-pipeline.service
+
+[Install]
+WantedBy=timers.target
+[Service]
+Type=oneshot
+User=adpbetty
+Group=adpbetty
+WorkingDirectory=/srv/adpbetty/inbox
+
+# Abort immediately if inbox MANIFEST.sha256 is missing or any file fails SHA-256 verification
+ExecStartPre=/usr/bin/sha256sum --check --strict /srv/adpbetty/inbox/MANIFEST.sha256
+
+# Run offline deduplication and output manifest generation
+ExecStart=/usr/bin/python3 /srv/adpbetty/pipeline/ingest_dedup.py \
+  --input-dir /srv/adpbetty/inbox \
+  --out-dir /srv/adpbetty/out
+# Reload unit definitions and run the service once
+sudo systemctl daemon-reload
+sudo systemctl start adpbetty-pipeline.service
+
+# Check unit exit state and sandbox properties
+systemctl status adpbetty-pipeline.service
+systemd-analyze security adpbetty-pipeline.service
+
+# Inspect journal output for this run
+sudo journalctl -u adpbetty-pipeline.service -n 50 --no-pager
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin adpbetty
+sudo mkdir -p /srv/adpbetty/inbox /srv/adpbetty/out /srv/adpbetty/pipeline
+sudo cp pipeline/ingest_dedup.py /srv/adpbetty/pipeline/
+sudo chown -R root:root /srv/adpbetty
+sudo chmod -R a+rX /srv/adpbetty
+sudo chown adpbetty:adpbetty /srv/adpbetty/out
+sudo chmod 0750 /srv/adpbetty/out
+[Unit]
+Description=adpBetty Offline Data Ingestion Pipeline
+After=local-fs.target
+ConditionPathIsDirectory=/srv/adpbetty/inbox
+ConditionPathIsDirectory=/srv/adpbetty/out
+
+[Service]
+Type=oneshot
+User=adpbetty
+Group=adpbetty
+WorkingDirectory=/srv/adpbetty
+
+# Pipeline execution (offline, read-only inbox, write to out)
+ExecStart=/usr/bin/python3 /srv/adpbetty/pipeline/ingest_dedup.py \
+  --input-dir /srv/adpbetty/inbox \
+  --out-dir /srv/adpbetty/out
+
+# Network & filesystem isolation
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/srv/adpbetty
+ReadWritePaths=/srv/adpbetty/out
+PrivateTmp=yes
+
+# Privilege & kernel hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Resource ceilings
+CPUQuota=200%
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=128
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=adpbetty-pipeline
+
+[Install]
+WantedBy=multi-user.target
+# 1. Confirm network mode is 'none' and read-only rootfs is true
+docker inspect adpbetty-lockdown --format 'Net={{.HostConfig.NetworkMode}} ReadOnly={{.HostConfig.ReadonlyRootfs}} CapDrop={{.HostConfig.CapDrop}}'
+
+# 2. Verify inside the container that no external interface exists and rootfs is read-only
+docker run --rm --network none --read-only --cap-drop=ALL --user 65534:65534 python:3.12-slim \
+  python3 -c "import os, socket; print('UID:', os.getuid()); s=socket.socket(); s.settimeout(2); s.connect(('1.1.1.1', 443))"
+3.1# Block all forwarded egress from Docker subnets (172.16.0.0/12) to external interfaces
+sudo iptables -I DOCKER-USER -s 172.16.0.0/12 ! -d 172.16.0.0/12 -j DROP
+
+# Block forwarded IPv6 egress from Docker subnets if IPv6 is enabled
+sudo ip6tables -I DOCKER-USER -s fd00::/8 ! -d fd00::/8 -j DROP
+{
+  "icc": false,
+  "userland-proxy": false,
+  "no-new-privileges": true,
+  "live-restore": true,
+  "insecure-registries": [],
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+services:
+  pipeline-lockdown:
+    image: python:3.12-slim
+    container_name: adpbetty-lockdown
+    network_mode: "none"
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: "2.0"
+    mem_limit: 1g
+    memswap_limit: 1g
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    volumes:
+      - ./inbox:/data/inbox:ro
+      - ./out:/data/out:rw
+    command: ["python3", "/data/inbox/ingest_dedup.py"]
+#!/usr/bin/env python3
+"""Prepend matching license and copyright headers to source files and skip licensed ones."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+DEFAULT_EXCLUDE_DIRS: set[str] = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+}
+
+EXTENSION_TO_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".ts": "c_style",
+    ".tsx": "c_style",
+    ".js": "c_style",
+    ".jsx": "c_style",
+    ".mjs": "c_style",
+    ".cjs": "c_style",
+}
+
+ALREADY_LICENSED_RE = re.compile(
+    r"(copyright\s+\(?c\)?|spdx-license-identifier|mit license|apache license|"
+    r"all rights reserved|proprietary and confidential|permission is hereby granted)",
+    re.IGNORECASE,
+)
+
+SHEBANG_RE = re.compile(r"^#!.*\n")
+SHELLCHECK_RE = re.compile(r"^(?:#\s*shellcheck\s+.*\n)+")
+GO_BUILD_TAG_RE = re.compile(r"^(?:(?://go:build\s+.*|//\s*\+build\s+.*)\n)+")
+
+
+def build_header_lines(license_type: str, year: int, holder: str) -> list[str]:
+    if license_type == "MIT":
+        return [
+            f"Copyright (c) {year} {holder}",
+            "SPDX-License-Identifier: MIT",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            'of this software and associated documentation files (the "Software"), to deal',
+            "in the Software without restriction, including without limitation the rights",
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+            "copies of the Software, subject to the following conditions above and in LICENSE.",
+        ]
+    if license_type == "Apache-2.0":
+        return [
+            f"Copyright {year} {holder}",
+            "SPDX-License-Identifier: Apache-2.0",
+            'Licensed under the Apache License, Version 2.0 (the "License");',
+            "you may not use this file except in compliance with the License.",
+            "You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0",
+        ]
+    return [
+        f"Copyright (c) {year} {holder}. All Rights Reserved.",
+        "SPDX-License-Identifier: LicenseRef-Proprietary-Commercial",
+        "PROPRIETARY AND CONFIDENTIAL. Unauthorized copying or distribution is prohibited.",
+    ]
+
+
+def format_header_for_language(language: str, header_lines: list[str]) -> str:
+    if language in ("python", "shell"):
+        commented = "\n".join(f"# {line}" if line else "#" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "go":
+        commented = "\n".join(f"// {line}" if line else "//" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "c_style":
+        body = "\n".join(f" * {line}" if line else " *" for line in header_lines)
+        return f"/**\n{body}\n */\n\n"
+    raise ValueError(f"Unsupported language family: {language}")
+
+
+def is_already_licensed(content: str, scan_prefix_chars: int = 2000) -> bool:
+    return bool(ALREADY_LICENSED_RE.search(content[:scan_prefix_chars]))
+
+
+def find_insertion_offset(content: str, language: str) -> int:
+    """Compute character offset after shebangs or Go build tags so directives remain valid."""
+    pos = 0
+    if content.startswith("\ufeff"):
+        pos = 1
+
+    rest = content[pos:]
+    if language in ("python", "shell"):
+        m_shebang = SHEBANG_RE.match(rest)
+        if m_shebang:
+            pos += m_shebang.end()
+            rest = content[pos:]
+        if language == "shell":
+            m_sc = SHELLCHECK_RE.match(rest)
+            if m_sc:
+                pos += m_sc.end()
+    elif language == "go":
+        m_build = GO_BUILD_TAG_RE.match(rest)
+        if m_build:
+            pos += m_build.end()
+
+    return pos
+
+
+def prepend_header_to_text(content: str, language: str, header_block: str) -> str:
+    idx = find_insertion_offset(content, language)
+    prefix = content[:idx]
+    suffix = content[idx:].lstrip("\r\n")
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    if suffix:
+        return f"{prefix}{header_block}{suffix}\n"
+    return f"{prefix}{header_block.rstrip()}\n"
+
+
+def iter_target_files(root: Path, exclude_dirs: set[str]) -> list[tuple[Path, str]]:
+    targets: list[tuple[Path, str]] = []
+    if root.is_file():
+        lang = EXTENSION_TO_LANGUAGE.get(root.suffix.lower())
+        return [(root, lang)] if lang else []
+
+    for dirpath, dirnames, filenames in os_walk_sorted(root, exclude_dirs):
+        _ = dirpath
+        dirnames[:] = [d for d in dirnames if d not in exclude_dirs and not (Path(dirpath) / d).is_symlink()]
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            lang = EXTENSION_TO_LANGUAGE.get(fpath.suffix.lower())
+            if lang:
+                targets.append((fpath, lang))
+    return targets
+
+
+def os_walk_sorted(root: Path, exclude_dirs: set[str]):
+    import os
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
+        yield current_root, dirs, files
+
+
+def process_directory(
+    root: Path,
+    license_type: str,
+    year: int,
+    holder: str,
+    exclude_dirs: set[str],
+    dry_run: bool = False,
+    check_only: bool = False,
+) -> tuple[int, int]:
+    header_lines = build_header_lines(license_type=license_type, year=year, holder=holder)
+    updated_count = 0
+    skipped_count = 0
+
+    for fpath, language in iter_target_files(root, exclude_dirs):
+        raw_content = fpath.read_text(encoding="utf-8")
+        if is_already_licensed(raw_content):
+            skipped_count += 1
+            print(f"[SKIP] Already licensed: {fpath}")
+            continue
+
+        header_block = format_header_for_language(language, header_lines)
+        new_content = prepend_header_to_text(raw_content, language, header_block)
+        updated_count += 1
+
+        if dry_run or check_only:
+            mode_label = "CHECK" if check_only else "DRY-RUN"
+            print(f"[{mode_label}] Missing header: {fpath}")
+        else:
+            fpath.write_text(new_content, encoding="utf-8")
+            print(f"[UPDATED] Prepended {license_type} header: {fpath}")
+
+    return updated_count, skipped_count
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prepend license/copyright headers to Python, Go, shell, and JS/TS files."
+    )
+    parser.add_argument("root", type=Path, help="Target file or repository directory")
+    parser.add_argument(
+        "--license",
+        choices=["MIT", "Apache-2.0", "Proprietary-Commercial"],
+        default="MIT",
+        help="License header profile",
+    )
+    parser.add_argument("--year", type=int, default=2026, help="Copyright year")
+    parser.add_argument(
+        "--holder",
+        default="Robert Edward Evans / WK Precision Enterprise LLC",
+        help="Copyright / rights holder",
+    )
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        help="Additional directory name to exclude (repeatable)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with code 1 if any target files lack a license header",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not args.root.exists():
+        print(f"Error: path does not exist: {args.root}", file=sys.stderr)
+        return 1
+
+    excludes = set(DEFAULT_EXCLUDE_DIRS) | set(args.exclude_dir)
+    updated, skipped = process_directory(
+        root=args.root,
+        license_type=args.license,
+        year=args.year,
+        holder=args.holder,
+        exclude_dirs=excludes,
+        dry_run=args.dry_run,
+        check_only=args.check,
+    )
+    print(f"Summary: updated={updated}, skipped={skipped}")
+    if args.check and updated > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+0#!/usr/bin/env python3
+"""Master tracker for files, archives, Git repositories, SHA-256 hashes, and baseline drift."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MANIFEST_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_archive(path: Path) -> list[dict]:
+    entries: list[dict] = []
+    lower = path.name.lower()
+    try:
+        if lower.endswith(".zip") and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    raw = zf.read(info.filename)
+                    entries.append({
+                        "member": info.filename,
+                        "size": info.file_size,
+                        "sha256": sha256_bytes(raw),
+                    })
+        elif lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")) and tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    extracted = tf.extractfile(member)
+                    raw = extracted.read() if extracted else b""
+                    entries.append({
+                        "member": member.name,
+                        "size": member.size,
+                        "sha256": sha256_bytes(raw),
+                    })
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        entries.append({"member": "<error>", "error": str(exc)})
+    return entries
+
+
+def git_repo_info(repo_dir: Path) -> dict | None:
+    if not (repo_dir / ".git").exists():
+        return None
+    info: dict = {
+        "repo_path": str(repo_dir),
+        "head": "",
+        "branch": "",
+        "dirty": False,
+        "unreachable_objects": 0,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if head.returncode == 0:
+            info["head"] = head.stdout.strip()
+
+        branch = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if branch.returncode == 0:
+            info["branch"] = branch.stdout.strip()
+
+        status = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if status.returncode == 0:
+            info["dirty"] = bool(status.stdout.strip())
+
+        fsck = subprocess.run(
+            ["git", "-C", str(repo_dir), "fsck", "--unreachable", "--dangling", "--no-reflogs"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        if fsck.returncode == 0:
+            info["unreachable_objects"] = sum(
+                1 for line in fsck.stdout.splitlines() if line.startswith(("unreachable ", "dangling "))
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["git_error"] = str(exc)
+    return info
+
+
+def collect_records(root: Path, out_dir: Path, exclude_dirs: set[str]) -> list[dict]:
+    records: list[dict] = []
+    out_resolved = out_dir.resolve()
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current_root)
+        current_resolved = current_path.resolve()
+
+        if current_resolved == out_resolved or out_resolved in current_resolved.parents:
+            dirs[:] = []
+            continue
+
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in exclude_dirs and not (current_path / d).is_symlink()
+        )
+
+        git_meta = git_repo_info(current_path)
+        if git_meta is not None:
+            git_payload = json.dumps(git_meta, sort_keys=True)
+            records.append({
+                "record_id": sha256_bytes(f"git:{current_path}:{git_meta.get('head','')}".encode()),
+                "kind": "git_repo",
+                "path": str(current_path),
+                "size": 0,
+                "sha256": sha256_bytes(git_payload.encode()),
+                "archive_count": 0,
+                "meta_json": git_payload,
+            })
+
+        for fname in sorted(files):
+            fpath = current_path / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                st = fpath.lstat()
+                digest = sha256_file(fpath)
+            except OSError as exc:
+                records.append({
+                    "record_id": sha256_bytes(f"err:{fpath}:{exc}".encode()),
+                    "kind": "file_error",
+                    "path": str(fpath),
+                    "size": 0,
+                    "sha256": "",
+                    "archive_count": 0,
+                    "meta_json": json.dumps({"error": str(exc)}, sort_keys=True),
+                })
+                continue
+
+            archive_entries = inspect_archive(fpath)
+            kind = "archive" if archive_entries else "file"
+            meta = {
+                "mode": oct(st.st_mode & 0o7777),
+                "mtime_ns": st.st_mtime_ns,
+                "archive_entries": archive_entries,
+            }
+            records.append({
+                "record_id": sha256_bytes(f"{kind}:{fpath}:{digest}".encode()),
+                "kind": kind,
+                "path": str(fpath),
+                "size": st.st_size,
+                "sha256": digest,
+                "archive_count": len(archive_entries),
+                "meta_json": json.dumps(meta, sort_keys=True),
+            })
+
+    return records
+
+
+def load_baseline_entries(baseline_path: Path, root: Path) -> list[dict]:
+    """Load expected items from a SHA-256 manifest or CSV file."""
+    if not baseline_path.is_file():
+        raise FileNotFoundError(f"Baseline file does not exist: {baseline_path}")
+
+    entries: list[dict] = []
+    if baseline_path.suffix.lower() == ".csv":
+        with baseline_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for idx, row in enumerate(reader, start=1):
+                clean_row = {k.strip(): (v or "").strip() for k, v in row.items() if k}
+                digest = (
+                    clean_row.get("sha256")
+                    or clean_row.get("sha256_digest")
+                    or clean_row.get("expected_sha256")
+                    or ""
+                ).lower()
+                raw_path = (
+                    clean_row.get("path")
+                    or clean_row.get("file_path")
+                    or clean_row.get("identifier")
+                    or clean_row.get("rule_id")
+                    or f"csv_row_{idx}"
+                )
+                resolved_path = str((root / raw_path).resolve()) if not Path(raw_path).is_absolute() else str(Path(raw_path).resolve())
+                entries.append({
+                    "source_ref": raw_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest if SHA256_RE.match(digest) else "",
+                })
+    else:
+        for line_no, raw_line in enumerate(baseline_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = MANIFEST_LINE_RE.match(line)
+            if match:
+                digest, rel_path = match.group(1).lower(), match.group(2).strip()
+                resolved_path = str((root / rel_path).resolve()) if not Path(rel_path).is_absolute() else str(Path(rel_path).resolve())
+                entries.append({
+                    "source_ref": rel_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest,
+                })
+            else:
+                entries.append({
+                    "source_ref": f"manifest_line_{line_no}",
+                    "resolved_path": "",
+                    "expected_sha256": "",
+                    "parse_error": f"Unrecognized manifest line: {line}",
+                })
+    return entries
+
+
+def compare_against_baseline(records: list[dict], baseline_entries: list[dict], root: Path) -> list[dict]:
+    """Return drift records for missing or digest-changed items."""
+    by_resolved_path: dict[str, dict] = {}
+    by_basename: dict[str, list[dict]] = {}
+    all_observed_digests: set[str] = set()
+
+    for rec in records:
+        if rec.get("kind") not in ("file", "archive"):
+            continue
+        p = Path(rec["path"])
+        resolved = str(p.resolve())
+        by_resolved_path[resolved] = rec
+        by_basename.setdefault(p.name, []).append(rec)
+        if rec.get("sha256"):
+            all_observed_digests.add(rec["sha256"].lower())
+
+    drift_events: list[dict] = []
+    seen_events: set[tuple[str, str, str]] = set()
+
+    for item in baseline_entries:
+        source_ref = item["source_ref"]
+        expected_sha = item.get("expected_sha256", "")
+        resolved_path = item.get("resolved_path", "")
+
+        matched_rec = by_resolved_path.get(resolved_path) if resolved_path else None
+        if matched_rec is None and source_ref:
+            candidates = by_basename.get(Path(source_ref).name, [])
+            if len(candidates) == 1:
+                matched_rec = candidates[0]
+
+        if matched_rec is None:
+            # If expected_sha exists anywhere in indexed files, treat as moved/present; otherwise missing
+            if expected_sha and expected_sha in all_observed_digests:
+                continue
+            event_key = ("missing", source_ref, expected_sha)
+            if event_key not in seen_events:
+                seen_events.add(event_key)
+                drift_events.append({
+                    "event_id": sha256_bytes(f"missing:{source_ref}:{expected_sha}".encode()),
+                    "status": "missing",
+                    "source_ref": source_ref,
+                    "observed_path": matched_rec["path"] if matched_rec else "",
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": "",
+                    "detail": item.get("parse_error", "Target item not found in indexed files"),
+                })
+        else:
+            actual_sha = (matched_rec.get("sha256") or "").lower()
+            if expected_sha and actual_sha != expected_sha:
+                event_key = ("changed", matched_rec["path"], f"{expected_sha}->{actual_sha}")
+                if event_key not in seen_events:
+                    seen_events.add(event_key)
+                    drift_events.append({
+                        "event_id": sha256_bytes(f"changed:{matched_rec['path']}:{expected_sha}:{actual_sha}".encode()),
+                        "status": "changed",
+                        "source_ref": source_ref,
+                        "observed_path": matched_rec["path"],
+                        "expected_sha256": expected_sha,
+                        "actual_sha256": actual_sha,
+                        "deta# Preview changes across a repository without writing files
+python3 apply_license_headers.py . --license MIT --year 2026 --dry-run
+
+# Apply headers in place and skip files that already have license/copyright text
+python3 apply_license_headers.py . --license MIT --year 2026
+
+# Verify in CI that all source files have headers (exits 1 if any are missing)
+python3 apply_license_headers.py . --license MIT --year 2026 --check
+#!/usr/bin/env python3
+"""Prepend matching license and copyright headers to source files and skip licensed ones."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+DEFAULT_EXCLUDE_DIRS: set[str] = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+}
+
+EXTENSION_TO_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".ts": "c_style",
+    ".tsx": "c_style",
+    ".js": "c_style",
+    ".jsx": "c_style",
+    ".mjs": "c_style",
+    ".cjs": "c_style",
+}
+
+ALREADY_LICENSED_RE = re.compile(
+    r"(copyright\s+\(?c\)?|spdx-license-identifier|mit license|apache license|"
+    r"all rights reserved|proprietary and confidential|permission is hereby granted)",
+    re.IGNORECASE,
+)
+
+SHEBANG_RE = re.compile(r"^#!.*\n")
+SHELLCHECK_RE = re.compile(r"^(?:#\s*shellcheck\s+.*\n)+")
+GO_BUILD_TAG_RE = re.compile(r"^(?:(?://go:build\s+.*|//\s*\+build\s+.*)\n)+")
+
+
+def build_header_lines(license_type: str, year: int, holder: str) -> list[str]:
+    if license_type == "MIT":
+        return [
+            f"Copyright (c) {year} {holder}",
+            "SPDX-License-Identifier: MIT",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            'of this software and associated documentation files (the "Software"), to deal',
+            "in the Software without restriction, including without limitation the rights",
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+            "copies of the Software, subject to the following conditions above and in LICENSE.",
+        ]
+    if license_type == "Apache-2.0":
+        return [
+            f"Copyright {year} {holder}",
+            "SPDX-License-Identifier: Apache-2.0",
+            'Licensed under the Apache License, Version 2.0 (the "License");',
+            "you may not use this file except in compliance with the License.",
+            "You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0",
+        ]
+    return [
+        f"Copyright (c) {year} {holder}. All Rights Reserved.",
+        "SPDX-License-Identifier: LicenseRef-Proprietary-Commercial",
+        "PROPRIETARY AND CONFIDENTIAL. Unauthorized copying or distribution is prohibited.",
+    ]
+
+
+def format_header_for_language(language: str, header_lines: list[str]) -> str:
+    if language in ("python", "shell"):
+        commented = "\n".join(f"# {line}" if line else "#" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "go":
+        commented = "\n".join(f"// {line}" if line else "//" for line in header_lines)
+        return f"{commented}\n\n"
+    if language == "c_style":
+        body = "\n".join(f" * {line}" if line else " *" for line in header_lines)
+        return f"/**\n{body}\n */\n\n"
+    raise ValueError(f"Unsupported language family: {language}")
+
+
+def is_already_licensed(content: str, scan_prefix_chars: int = 2000) -> bool:
+    return bool(ALREADY_LICENSED_RE.search(content[:scan_prefix_chars]))
+
+
+def find_insertion_offset(content: str, language: str) -> int:
+    """Compute character offset after shebangs or Go build tags so directives remain valid."""
+    pos = 0
+    if content.startswith("\ufeff"):
+        pos = 1
+
+    rest = content[pos:]
+    if language in ("python", "shell"):
+        m_shebang = SHEBANG_RE.match(rest)
+        if m_shebang:
+            pos += m_shebang.end()
+            rest = content[pos:]
+        if language == "shell":
+            m_sc = SHELLCHECK_RE.match(rest)
+            if m_sc:
+                pos += m_sc.end()
+    elif language == "go":
+        m_build = GO_BUILD_TAG_RE.match(rest)
+        if m_build:
+            pos += m_build.end()
+
+    return pos
+
+
+def prepend_header_to_text(content: str, language: str, header_block: str) -> str:
+    idx = find_insertion_offset(content, language)
+    prefix = content[:idx]
+    suffix = content[idx:].lstrip("\r\n")
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    if suffix:
+        return f"{prefix}{header_block}{suffix}\n"
+    return f"{prefix}{header_block.rstrip()}\n"
+
+
+def iter_target_files(root: Path, exclude_dirs: set[str]) -> list[tuple[Path, str]]:
+    targets: list[tuple[Path, str]] = []
+    if root.is_file():
+        lang = EXTENSION_TO_LANGUAGE.get(root.suffix.lower())
+        return [(root, lang)] if lang else []
+
+    for dirpath, dirnames, filenames in os_walk_sorted(root, exclude_dirs):
+        _ = dirpath
+        dirnames[:] = [d for d in dirnames if d not in exclude_dirs and not (Path(dirpath) / d).is_symlink()]
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            lang = EXTENSION_TO_LANGUAGE.get(fpath.suffix.lower())
+            if lang:
+                targets.append((fpath, lang))
+    return targets
+
+
+def os_walk_sorted(root: Path, exclude_dirs: set[str]):
+    import os
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
+        yield current_root, dirs, files
+
+
+def process_directory(
+    root: Path,
+    license_type: str,
+    year: int,
+    holder: str,
+    exclude_dirs: set[str],
+    dry_run: bool = False,
+    check_only: bool = False,
+) -> tuple[int, int]:
+    header_lines = build_header_lines(license_type=license_type, year=year, holder=holder)
+    updated_count = 0
+    skipped_count = 0
+
+    for fpath, language in iter_target_files(root, exclude_dirs):
+        raw_content = fpath.read_text(encoding="utf-8")
+        if is_already_licensed(raw_content):
+            skipped_count += 1
+            print(f"[SKIP] Already licensed: {fpath}")
+            continue
+
+        header_block = format_header_for_language(language, header_lines)
+        new_content = prepend_header_to_text(raw_content, language, header_block)
+        updated_count += 1
+
+        if dry_run or check_only:
+            mode_label = "CHECK" if check_only else "DRY-RUN"
+            print(f"[{mode_label}] Missing header: {fpath}")
+        else:
+            fpath.write_text(new_content, encoding="utf-8")
+            print(f"[UPDATED] Prepended {license_type} header: {fpath}")
+
+    return updated_count, skipped_count
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prepend license/copyright headers to Python, Go, shell, and JS/TS files."
+    )
+    parser.add_argument("root", type=Path, help="Target file or repository directory")
+    parser.add_argument(
+        "--license",
+        choices=["MIT", "Apache-2.0", "Proprietary-Commercial"],
+        default="MIT",
+        help="License header profile",
+    )
+    parser.add_argument("--year", type=int, default=2026, help="Copyright year")
+    parser.add_argument(
+        "--holder",
+        default="Robert Edward Evans / WK Precision Enterprise LLC",
+        help="Copyright / rights holder",
+    )
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        help="Additional directory name to exclude (repeatable)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with code 1 if any target files lack a license header",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not args.root.exists():
+        print(f"Error: path does not exist: {args.root}", file=sys.stderr)
+        return 1
+
+    excludes = set(DEFAULT_EXCLUDE_DIRS) | set(args.exclude_dir)
+    updated, skipped = process_directory(
+        root=args.root,
+        license_type=args.license,
+        year=args.year,
+        holder=args.holder,
+        exclude_dirs=excludes,
+        dry_run=args.dry_run,
+        check_only=args.check,
+    )
+    print(f"Summary: updated={updated}, skipped={skipped}")
+    if args.check and updated > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+#!/usr/bin/env python3
+"""Master tracker for files, archives, Git repositories, SHA-256 hashes, and baseline drift."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MANIFEST_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_archive(path: Path) -> list[dict]:
+    entries: list[dict] = []
+    lower = path.name.lower()
+    try:
+        if lower.endswith(".zip") and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    raw = zf.read(info.filename)
+                    entries.append({
+                        "member": info.filename,
+                        "size": info.file_size,
+                        "sha256": sha256_bytes(raw),
+                    })
+        elif lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")) and tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    extracted = tf.extractfile(member)
+                    raw = extracted.read() if extracted else b""
+                    entries.append({
+                        "member": member.name,
+                        "size": member.size,
+                        "sha256": sha256_bytes(raw),
+                    })
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        entries.append({"member": "<error>", "error": str(exc)})
+    return entries
+
+
+def git_repo_info(repo_dir: Path) -> dict | None:
+    if not (repo_dir / ".git").exists():
+        return None
+    info: dict = {
+        "repo_path": str(repo_dir),
+        "head": "",
+        "branch": "",
+        "dirty": False,
+        "unreachable_objects": 0,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if head.returncode == 0:
+            info["head"] = head.stdout.strip()
+
+        branch = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if branch.returncode == 0:
+            info["branch"] = branch.stdout.strip()
+
+        status = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if status.returncode == 0:
+            info["dirty"] = bool(status.stdout.strip())
+
+        fsck = subprocess.run(
+            ["git", "-C", str(repo_dir), "fsck", "--unreachable", "--dangling", "--no-reflogs"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        if fsck.returncode == 0:
+            info["unreachable_objects"] = sum(
+                1 for line in fsck.stdout.splitlines() if line.startswith(("unreachable ", "dangling "))
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["git_error"] = str(exc)
+    return info
+
+
+def collect_records(root: Path, out_dir: Path, exclude_dirs: set[str]) -> list[dict]:
+    records: list[dict] = []
+    out_resolved = out_dir.resolve()
+
+    for current_root, dirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current_root)
+        current_resolved = current_path.resolve()
+
+        if current_resolved == out_resolved or out_resolved in current_resolved.parents:
+            dirs[:] = []
+            continue
+
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in exclude_dirs and not (current_path / d).is_symlink()
+        )
+
+        git_meta = git_repo_info(current_path)
+        if git_meta is not None:
+            git_payload = json.dumps(git_meta, sort_keys=True)
+            records.append({
+                "record_id": sha256_bytes(f"git:{current_path}:{git_meta.get('head','')}".encode()),
+                "kind": "git_repo",
+                "path": str(current_path),
+                "size": 0,
+                "sha256": sha256_bytes(git_payload.encode()),
+                "archive_count": 0,
+                "meta_json": git_payload,
+            })
+
+        for fname in sorted(files):
+            fpath = current_path / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                st = fpath.lstat()
+                digest = sha256_file(fpath)
+            except OSError as exc:
+                records.append({
+                    "record_id": sha256_bytes(f"err:{fpath}:{exc}".encode()),
+                    "kind": "file_error",
+                    "path": str(fpath),
+                    "size": 0,
+                    "sha256": "",
+                    "archive_count": 0,
+                    "meta_json": json.dumps({"error": str(exc)}, sort_keys=True),
+                })
+                continue
+
+            archive_entries = inspect_archive(fpath)
+            kind = "archive" if archive_entries else "file"
+            meta = {
+                "mode": oct(st.st_mode & 0o7777),
+                "mtime_ns": st.st_mtime_ns,
+                "archive_entries": archive_entries,
+            }
+            records.append({
+                "record_id": sha256_bytes(f"{kind}:{fpath}:{digest}".encode()),
+                "kind": kind,
+                "path": str(fpath),
+                "size": st.st_size,
+                "sha256": digest,
+                "archive_count": len(archive_entries),
+                "meta_json": json.dumps(meta, sort_keys=True),
+            })
+
+    return records
+
+
+def load_baseline_entries(baseline_path: Path, root: Path) -> list[dict]:
+    """Load expected items from a SHA-256 manifest or CSV file."""
+    if not baseline_path.is_file():
+        raise FileNotFoundError(f"Baseline file does not exist: {baseline_path}")
+
+    entries: list[dict] = []
+    if baseline_path.suffix.lower() == ".csv":
+        with baseline_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for idx, row in enumerate(reader, start=1):
+                clean_row = {k.strip(): (v or "").strip() for k, v in row.items() if k}
+                digest = (
+                    clean_row.get("sha256")
+                    or clean_row.get("sha256_digest")
+                    or clean_row.get("expected_sha256")
+                    or ""
+                ).lower()
+                raw_path = (
+                    clean_row.get("path")
+                    or clean_row.get("file_path")
+                    or clean_row.get("identifier")
+                    or clean_row.get("rule_id")
+                    or f"csv_row_{idx}"
+                )
+                resolved_path = str((root / raw_path).resolve()) if not Path(raw_path).is_absolute() else str(Path(raw_path).resolve())
+                entries.append({
+                    "source_ref": raw_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest if SHA256_RE.match(digest) else "",
+                })
+    else:
+        for line_no, raw_line in enumerate(baseline_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = MANIFEST_LINE_RE.match(line)
+            if match:
+                digest, rel_path = match.group(1).lower(), match.group(2).strip()
+                resolved_path = str((root / rel_path).resolve()) if not Path(rel_path).is_absolute() else str(Path(rel_path).resolve())
+                entries.append({
+                    "source_ref": rel_path,
+                    "resolved_path": resolved_path,
+                    "expected_sha256": digest,
+                })
+            else:
+                entries.append({
+                    "source_ref": f"manifest_line_{line_no}",
+                    "resolved_path": "",
+                    "expected_sha256": "",
+                    "parse_error": f"Unrecognized manifest line: {line}",
+                })
+    return entries
+
+
+def compare_against_baseline(records: list[dict], baseline_entries: list[dict], root: Path) -> list[dict]:
+    """Return drift records for missing or digest-changed items."""
+    by_resolved_path: dict[str, dict] = {}
+    by_basename: dict[str, list[dict]] = {}
+    all_observed_digests: set[str] = set()
+
+    for rec in records:
+        if rec.get("kind") not in ("file", "archive"):
+            continue
+        p = Path(rec["path"])
+        resolved = str(p.resolve())
+        by_resolved_path[resolved] = rec
+        by_basename.setdefault(p.name, []).append(rec)
+        if rec.get("sha256"):
+            all_observed_digests.add(rec["sha256"].lower())
+
+    drift_events: list[dict] = []
+    seen_events: set[tuple[str, str, str]] = set()
+
+    for item in baseline_entries:
+        source_ref = item["source_ref"]
+        expected_sha = item.get("expected_sha256", "")
+        resolved_path = item.get("resolved_path", "")
+
+        matched_rec = by_resolved_path.get(resolved_path) if resolved_path else None
+        if matched_rec is None and source_ref:
+            candidates = by_basename.get(Path(source_ref).name, [])
+            if len(candidates) == 1:
+                matched_rec = candidates[0]
+
+        if matched_rec is None:
+            # If expected_sha exists anywhere in indexed files, treat as moved/present; otherwise missing
+            if expected_sha and expected_sha in all_observed_digests:
+                continue
+            event_key = ("missing", source_ref, expected_sha)
+            if event_key not in seen_events:
+                seen_events.add(event_key)
+                drift_events.append({
+                    "event_id": sha256_bytes(f"missing:{source_ref}:{expected_sha}".encode()),
+                    "status": "missing",
+                    "source_ref": source_ref,
+                    "observed_path": matched_rec["path"] if matched_rec else "",
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": "",
+                    "detail": item.get("parse_error", "Target item not found in indexed files"),
+                })
+        else:
+            actual_sha = (matched_rec.get("sha256") or "").lower()
+            if expected_sha and actual_sha != expected_sha:
+                event_key = ("changed", matched_rec["path"], f"{expected_sha}->{actual_sha}")
+                if event_key not in seen_events:
+                    seen_events.add(event_key)
+                    drift_events.append({
+                        "event_id": sha256_bytes(f"changed:{matched_rec['path']}:{expected_sha}:{actual_sha}".encode()),
+                        "status": "changed",
+                        "source_ref": source_ref,
+                        "observed_path": matched_rec["path"],
+                        "expected_sha256": expected_sha,
+                        "actual_sha256": actual_sha,
+                        "detail": "SHA-256 digest differs from baseline",
+                    })
+
+    return drift_events
+
+
+def write_master_outputs(records: list[dict], out_dir: Path, drift_events: list[dict] | None = None) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = out_dir / "master_records.jsonl"
+    drift_jsonl_path = out_dir / "drift_report.jsonl"
+    db_path = out_dir / "master_tracker.db"
+    manifest_path = out_dir / "MASTER_MANIFEST.sha256"
+
+    seen: set[str] = set()
+    unique_records: list[dict] = []
+    for rec in records:
+        rid = rec["record_id"]
+        if rid not in seen:
+            seen.add(rid)
+            unique_records.append(rec)
+
+    events = drift_events or []
+
+    with jsonl_path.open("w", encoding="utf-8") as jf:
+        for rec in unique_records:
+            jf.write(json.dumps(rec, sort_keys=True) + "\n")
+
+    with drift_jsonl_path.open("w", encoding="utf-8") as df:
+        for ev in events:
+            df.write(json.dumps(ev, sort_keys=True) + "\n")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS master_records (
+                record_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                archive_count INTEGER NOT NULL,
+                meta_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drift_events (
+                event_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                observed_path TEXT NOT NULL,
+                expected_sha256 TEXT NOT NULL,
+                actual_sha256 TEXT NOT NULL,
+                detail TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE VIEW IF NOT EXISTS tracker_summary AS
+            SELECT
+                kind,
+                COUNT(*) AS item_count,
+                SUM(size) AS total_bytes,
+                SUM(archive_count) AS total_archive_members
+            FROM master_records
+            GROUP BY kind
+            """
+        )
+        conn.execute(
+            """
+            CREATE VIEW IF NOT EXISTS drift_summary AS
+            SELECT
+                status,
+                COUNT(*) AS event_count
+            FROM drift_events
+            GROUP BY status
+            ORDER BY status
+            """
+        )
+        for rec in unique_records:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO master_records (
+                    record_id, kind, path, size, sha256, archive_count, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["record_id"],
+                    rec["kind"],
+                    rec["path"],
+                    rec["size"],
+                    rec["sha256"],
+                    rec["archive_count"],
+                    rec["meta_json"],
+                ),
+            )
+        for ev in events:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO drift_events (
+                    event_id, status, source_ref, observed_path,
+                    expected_sha256, actual_sha256, detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ev["event_id"],
+                    ev["status"],
+                    ev["source_ref"],
+                    ev["observed_path"],
+                    ev["expected_sha256"],
+                    ev["actual_sha256"],
+                    ev["detail"],
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with manifest_path.open("w", encoding="utf-8") as mf:
+        for artifact in (jsonl_path, drift_jsonl_path, db_path):
+            mf.write(f"{sha256_file(artifact)}  {artifact.name}\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Master tracker for files, archives, Git state, SHA-256, and drift.")
+    parser.add_argument("--root", type=Path, required=True, help="Root workspace directory to scan")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Destination directory for outputs")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Optional SHA-256 manifest or CSV file to compare against for missing/changed items",
+    )
+    parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        help="Directory name to skip (repeatable; e.g., .git, __pycache__, .venv)",
+    )
+    args = parser.parse_args()
+
+    excludes = {"__pycache__", ".venv", "venv", "node_modules", *args.exclude_dir}
+    records = collect_records(args.root, args.out_dir, excludes)
+    drift_events: list[dict] = []
+    if args.baseline is not None:
+        baseline_entries = load_baseline_entries(args.baseline, args.root)
+        drift_events = compare_against_baseline(records, baseline_entries, args.root)
+    write_master_outputs(records, args.out_dir, drift_events)
+
+
+if __name__ == "__main__":
+    main()
+head.returncodebranch.returncodeartifact.nameartifact.name1artifact.nameartifact.name
+#!/usr/bin/env python3
+"""Master tracker for files, archives, Git repositories, and SHA-256 manifests."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_archive(path: Path) -> list[dict]:
+    entries: list[dict] = []
+    lower = path.name.lower()
+    try:
+        if lower.endswith(".zip") and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    raw = zf.read(info.filename)
+                    entries.append({
+                        "member": info.filename,
+                        "size": info.file_size,
+                        "sha256": sha256_bytes(raw),
+                    })
+        elif lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")) and tarfile.is_tarfile(path):
+            with tarfile.open(path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    extracted = tf.extractfile(member)
+                    raw = extracted.read() if extracted else b""
+                    entries.append({
+                        "member": member.name,
+                        "size": member.size,
+                        "sha256": sha256_bytes(raw),
+                    })
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        entries.append({"member": "<error>", "error": str(exc)})
+    return entries
+
+
+def git_repo_info(repo_dir: Path) -> dict | None:
+    if not (repo_dir / ".git").exists():
+        return None
+    info: dict = {
+        "repo_path": str(repo_dir),
+        "head": "",
+        "branch": "",
+        "dirty": False,
+        "unreachable_objects": 0,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if head.returncode == 0:
+            info["head"] = head.stdout.strip()
+
+        branch = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if branch.returncode == 0:
+            info["branch"] = branch.stdout.strip()
+
+        status = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if status.returncode == 0:
+            info["dirty"] = bool(sargs.baselinehead.returncodebranch.returncodeartifact.nameartifact.name1artifact.nameartifact.namename: Verify Governance Keys, Badges, Permissions & License
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-governance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Expand and verify governance bundle
+        run: |
+          python3 master_access_license_expand.py \
+            --out-dir /tmp/governance_bundle \
+            --license MIT \
+            --effective-date 2026-12-13
+          python3 verify_access_license_bundle.py \
+            --bundle-dir /tmp/governance_bundle
+
+      - name: Run pytest governance tests
+        run: pytest -v tests/test_master_access_license.py
+importlib.utilfrom __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+
+def _load_module(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _resolve_scripts(tmp_path: Path, repo_root: Path) -> tuple[Path, Path]:
+    expand_candidates = (
+        repo_root / "master_access_license_expand.py",
+        repo_root / "scripts" / "master_access_license_expand.py",
+        tmp_path / "master_access_license_expand.py",
+    )
+    verify_candidates = (
+        repo_root / "verify_access_license_bundle.py",
+        repo_root / "scripts" / "verify_access_license_bundle.py",
+        tmp_path / "verify_access_license_bundle.py",
+    )
+    expand_script = next((p for p in expand_candidates if p.is_file()), None)
+    verify_script = next((p for p in verify_candidates if p.is_file()), None)
+    assert expand_script is not None, "master_access_license_expand.py not found"
+    assert verify_script is not None, "verify_access_license_bundle.py not found"
+    return expand_script, verify_script
+
+
+@pytest.mark.parametrize("license_name", ["MIT", "Apache-2.0", "Proprietary-Commercial"])
+def test_expand_and_verify_across_licenses(tmp_path: Path, license_name: str) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    expand_script, verify_script = _resolve_scripts(tmp_path, repo_root)
+    out_dir = tmp_path / f"governance_{license_name.lower()}"
+
+    gen_proc = subprocess.run(
+        [
+            sys.executable,
+            str(expand_script),
+            "--out-dir",
+            str(out_dir),
+            "--license",
+            license_name,
+            "--effective-date",
+            "2026-12-13",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen_proc.returncode == 0, f"Generator failed:\n{gen_proc.stdout}\n{gen_proc.stderr}"
+
+    ver_proc = subprocess.run(
+        [sys.executable, str(verify_script), "--bundle-dir", str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ver_proc.returncode == 0, f"Verifier failed:\n{ver_proc.stdout}\n{ver_proc.stderr}"
+
+    meta = json.loads((out_dir / "license_metadata.json").read_text(encoding="utf-8"))
+    assert meta["license_type"] == license_name
+
+
+def test_role_permissions_and_tamper_detection(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    expand_script, verify_script = _resolve_scripts(tmp_path, repo_root)
+    verifier = _load_module("verify_access_license_bundle", verify_script)
+    out_dir = tmp_path / "governance_check"
+
+    gen_proc = subprocess.run(
+        [sys.executable, str(expand_script), "--out-dir", str(out_dir), "--license", "MIT"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen_proc.returncode == 0
+
+    badges_data = json.loads((out_dir / "badges_permissions.json").read_text(encoding="utf-8"))
+    assert verifier.has_permission(badges_data, "super_master", "keys:rotate-and-revoke") is True
+    assert verifier.has_permission(badges_data, "super_master", "license:grant-and-audit") is True
+    assert verifier.has_permission(badges_data, "readonly_verifier", "repo:read") is True
+    assert verifier.has_permission(badges_data, "readonly_verifier", "repo:admin") is False
+    assert verifier.has_permission(badges_data, "unknown_role", "repo:read") is False
+
+    # Tamper with LICENSE after generation and confirm verifier catches the manifest mismatch
+    with (out_dir / "LICENSE").open("a", encoding="utf-8") as fh:
+        fh.write("\n# Unauthorized post-manifest edit\n")
+
+    tamper_proc = subprocess.run(
+        [sys.executable, str(verify_script), "--bundle-dir", str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tamper_proc.returncode != 0
+    assert "SHA-256 mismatch for LICENSE" in tamper_proc.stderr
+spec.loaderpython3 master_access_license_expand.py \
+  --out-dir ./governance_expanded \
+  --license MIT \
+  --effective-date 2026-12-13
+
+sha256sum -c ./governance_expanded/MANIFEST.sha256
+#!/usr/bin/env python3
+"""Verify integrity, key hierarchy invariants, role permissions, and license metadata."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+MANIFEST_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+REQUIRED_FILES = (
+    "master_keys_registry.json",
+    "badges_permissions.json",
+    "BADGES_AND_PERMISSIONS.md",
+    "LICENSE",
+    "license_metadata.json",
+    "MANIFEST.sha256",
+)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_manifest(bundle_dir: Path) -> list[str]:
+    errors: list[str] = []
+    for fname in REQUIRED_FILES:
+        if not (bundle_dir / fname).is_file():
+            errors.append(f"Missing required artifact: {fname}")
+    if errors:
+        return errors
+
+    manifest_path = bundle_dir / "MANIFEST.sha256"
+    expected_map: dict[str, str] = {}
+    for line_no, raw_line in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = MANIFEST_LINE_RE.match(line)
+        if not match:
+            errors.append(f"Malformed MANIFEST.sha256 line {line_no}: {raw_line!r}")
+            continue
+        digest, rel_name = match.group(1).lower(), Path(match.group(2).strip()).name
+        expected_map[rel_name] = digest
+
+    for fname, expected_digest in expected_map.items():
+        target = bundle_dir / fname
+        if not target.is_file():
+            errors.append(f"Manifest target missing on disk: {fname}")
+            continue
+        actual_digest = sha256_file(target)
+        if not hmac.compare_digest(actual_digest, expected_digest):
+            errors.append(f"SHA-256 mismatch for {fname}: expected={expected_digest} actual={actual_digest}")
+
+    return errors
+
+
+def verify_keys_and_badges(bundle_dir: Path) -> list[str]:
+    errors: list[str] = []
+    keys_data: dict[str, Any] = json.loads((bundle_dir / "master_keys_registry.json").read_text(encoding="utf-8"))
+    badges_data: dict[str, Any] = json.loads((bundle_dir / "badges_permissions.json").read_text(encoding="utf-8"))
+
+    hierarchy = keys_data.get("key_hierarchy", {})
+    master = hierarchy.get("master_authority", {})
+    signing = hierarchy.get("signing_subkey", {})
+    attestation = hierarchy.get("artifact_attestation_key", {})
+
+    if not master.get("forbid_parent_with_child_reuse"):
+        errors.append("Key hierarchy must enforce forbid_parent_with_child_reuse=True")
+    if signing.get("parent_key_id") != master.get("key_id"):
+        errors.append("Signing subkey parent_key_id must match master key_id")
+    if attestation.get("parent_key_id") != signing.get("key_id"):
+        errors.append("Attestation key parent_key_id must match signing subkey key_id")
+
+    if badges_data.get("default_effect") != "deny":
+        errors.append("Badge policy default_effect must be 'deny'")
+
+    badges = badges_data.get("badges", [])
+    roles_seen = {b.get("role") for b in badges}
+    for required_role in ("super_master", "maintainer_auditor", "readonly_verifier"):
+        if required_role not in roles_seen:
+            errors.append(f"Missing required governance role: {required_role}")
+
+    for badge in badges:
+        if badge.get("role") == "super_master" and not badge.get("requires_signed_commits"):
+            errors.append("super_master badge must require signed commits")
+        if badge.get("role") == "readonly_verifier":
+            forbidden = {"repo:write", "repo:admin", "keys:rotate-and-revoke", "license:grant-and-audit"}
+            overlap = forbidden.intersection(set(badge.get("permissions", [])))
+            if overlap:
+                errors.append(f"readonly_verifier holds forbidden write/admin permissions: {sorted(overlap)}")
+
+    return errors
+
+
+def verify_license(bundle_dir: Path) -> list[str]:
+    errors: list[str] = []
+    license_path = bundle_dir / "LICENSE"
+    meta_path = bundle_dir / "license_metadata.json"
+
+    license_text = license_path.read_text(encoding="utf-8").strip()
+    if not license_text:
+        errors.append("LICENSE file is empty")
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    actual_license_sha = sha256_file(license_path)
+    if not hmac.compare_digest(actual_license_sha, str(meta.get("license_file_sha256", "")).lower()):
+        errors.append("license_metadata.json license_file_sha256 does not match LICENSE file")
+
+    return errors
+
+
+def has_permission(badges_data: dict[str, Any], role: str, permission: str) -> bool:
+    if badges_data.get("default_effect") != "deny":
+        return False
+    for badge in badges_data.get("badges", []):
+        if badge.get("role") == role:
+            return permission in set(badge.get("permissions", []))
+    return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify expanded keys, badges, permissions, and license bundle.")
+    parser.add_argument("--bundle-dir", type=Path, required=True, help="Directory generated by master_access_license_expand.py")
+    args = parser.parse_args(argv)
+
+    if not args.bundle_dir.is_dir():
+        print(f"Error: bundle directory does not exist: {args.bundle_dir}", file=sys.stderr)
+        return 1
+
+    all_errors = [
+        *verify_manifest(args.bundle_dir),
+        *verify_keys_and_badges(args.bundle_dir),
+        *verify_license(args.bundle_dir),
+    ]
+    if all_errors:
+        for err in all_errors:
+            print(f"[FAIL] {err}", file=sys.stderr)
+        return 1
+
+    print(f"[OK] Verified governance bundle at {args.bundle_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+#!/usr/bin/env python3
+"""Automatically expand Master Keys, Badges, Permissions, and License artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_ROLES_BADGES: list[dict[str, Any]] = [
+    {
+        "badge_id": "BADGE-SUPER-MASTER",
+        "role": "super_master",
+        "label": "Super Master Authority",
+        "authority_basis": "Sole Managing Principal / Authorized Owner",
+        "permissions": [
+            "repo:read",
+            "repo:write",
+            "repo:admin",
+            "branch-protection:enforce",
+            "release:sign-and-publish",
+            "keys:rotate-and-revoke",
+            "license:grant-and-audit",
+        ],
+        "requires_signed_commits": True,
+        "mfa_required": True,
+    },
+    {
+        "badge_id": "BADGE-MAINTAINER-AUDIT",
+        "role": "maintainer_auditor",
+        "label": "Verified Maintainer & Auditor",
+        "authority_basis": "Delegated Repository Maintainer",
+        "permissions": [
+            "repo:read",
+            "repo:write",
+            "ci:trigger",
+            "manifest:verify",
+        ],
+        "requires_signed_commits": True,
+        "mfa_required": True,
+    },
+    {
+        "badge_id": "BADGE-READONLY-VERIFIER",
+        "role": "readonly_verifier",
+        "label": "Read-Only Integrity Verifier",
+        "authority_basis": "Automated Checksum & Compliance Reader",
+        "permissions": [
+            "repo:read",
+            "manifest:verify",
+            "report:read",
+        ],
+        "requires_signed_commits": False,
+        "mfa_required": False,
+    },
+]
+
+LICENSE_TEMPLATES: dict[str, dict[str, str]] = {
+    "MIT": {
+        "spdx_id": "MIT",
+        "summary": "Permissive open-source license allowing reuse, modification, and distribution with attribution and warranty disclaimer.",
+    },
+    "Apache-2.0": {
+        "spdx_id": "Apache-2.0",
+        "summary": "Permissive open-source license with explicit patent grant, modification notice requirement, and liability disclaimer.",
+    },
+    "Proprietary-Commercial": {
+        "spdx_id": "LicenseRef-Proprietary-Commercial",
+        "summary": "All rights reserved to owner/entity; no license granted except by explicit written agreement.",
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_key_hierarchy(
+    owner: str,
+    entity: str,
+    primary_account: str,
+    mirror_account: str,
+    key_fingerprint: str,
+    effective_date: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "1.0.0",
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "effective_date": effective_date,
+        "principal": owner,
+        "entity": entity,
+        "accounts": {
+            "primary": primary_account,
+            "mirror": mirror_account,
+        },
+        "key_hierarchy": {
+            "master_authority": {
+                "tier": 0,
+                "key_id": "MASTER-ROOT-01",
+                "public_fingerprint": key_fingerprint,
+                "custody_mode": "offline_airgapped_or_hardware_token",
+                "forbid_parent_with_child_reuse": True,
+                "rotation_policy": "annual_or_on_compromise",
+            },
+            "signing_subkey": {
+                "tier": 1,
+                "parent_key_id": "MASTER-ROOT-01",
+                "key_id": "SIGN-COMMIT-RELEASE-01",
+                "purpose": "git_commit_and_tag_signing",
+                "revocation_order": ["SIGN-COMMIT-RELEASE-01", "MASTER-ROOT-01"],
+            },
+            "artifact_attestation_key": {
+                "tier": 2,
+                "parent_key_id": "SIGN-COMMIT-RELEASE-01",
+                "key_id": "ATTEST-MANIFEST-SHA256-01",
+                "purpose": "checksum_manifest_and_release_bundle_attestation",
+            },
+        },
+        "zero_trust_controls": {
+            "default_effect": "deny",
+            "require_signed_commits": True,
+            "require_linear_history": True,
+            "forbid_force_push_protected_branches": True,
+        },
+    }
+
+
+def render_license_text(license_type: str, year: int, holder: str) -> str:
+    if license_type == "MIT":
+        return (
+            f"MIT License\n\n"
+            f"Copyright (c) {year} {holder}\n\n"
+            "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+            "of this software and associated documentation files (the \"Software\"), to deal\n"
+            "in the Software without restriction, including without limitation the rights\n"
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+            "copies of the Software, and to permit persons to whom the Software is\n"
+            "furnished to do so, subject to the following conditions:\n\n"
+            "The above copyright notice and this permission notice shall be included in all\n"
+            "copies or substantial portions of the Software.\n\n"
+            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+            "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+            "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+            "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+            "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+            "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+            "SOFTWARE.\n"
+        )
+    if license_type == "Apache-2.0":
+        return (
+            f"Apache License, Version 2.0\n"
+            f"Copyright {year} {holder}\n\n"
+            "Licensed under the Apache License, Version 2.0 (the \"License\");\n"
+            "you may not use this file except in compliance with the License.\n"
+            "You may obtain a copy of the License at\n\n"
+            "    http://www.apache.org/licenses/LICENSE-2.0\n\n"
+            "Unless required by applicable law or agreed to in writing, software\n"
+            "distributed under the License is distributed on an \"AS IS\" BASIS,\n"
+            "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, EXPRESS OR IMPLIED.\n"
+            "See the License for the specific language governing permissions and\n"
+            "limitations under the License.\n"
+        )
+    return (
+        f"PROPRIETARY AND CONFIDENTIAL\n"
+        f"Copyright (c) {year} {holder}. All Rights Reserved.\n\n"
+        "No license is granted under this file except as expressly set forth in a\n"
+        "signed written agreement executed by the rights holder.\n"
+    )
+
+
+def render_badges_markdown(badges: list[dict[str, Any]], license_type: str) -> str:
+    lines = [
+        "# Governance Badges & Permissions Matrix",
+        "",
+        f"- **Active License Profile:** `{license_type}`",
+        "- **Default Policy Effect:** `DENY` unless explicitly granted",
+        "",
+        "| Badge ID | Role | Label | Signed Commits | MFA | Permissions |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for b in badges:
+        perms = ", ".join(f"`{p}`" for p in b["permissions"])
+        lines.append(
+            f"| `{b['badge_id']}` | `{b['role']}` | {b['label']} | "
+            f"{'Yes' if b['requires_signed_commits'] else 'No'} | "
+            f"{'Yes' if b['mfa_required'] else 'No'} | {perms} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def expand_all(
+    out_dir: Path,
+    owner: str,
+    entity: str,
+    primary_account: str,
+    mirror_account: str,
+    key_fingerprint: str,
+    license_type: str,
+    effective_date: str,
+) -> list[Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    year = int(effective_date[:4]) if len(effective_date) >= 4 and effective_date[:4].isdigit() else datetime.now(timezone.utc).year
+    holder = f"{owner} / {entity}".strip(" /")
+
+    keys_path = out_dir / "master_keys_registry.json"
+    badges_json_path = out_dir / "badges_permissions.json"
+    badges_md_path = out_dir / "BADGES_AND_PERMISSIONS.md"
+    license_path = out_dir / "LICENSE"
+    license_meta_path = out_dir / "license_metadata.json"
+    manifest_path = out_dir / "MANIFEST.sha256"
+
+    keys_payload = build_key_hierarchy(
+        owner=owner,
+        entity=entity,
+        primary_account=primary_account,
+        mirror_account=mirror_account,
+        key_fingerprint=key_fingerprint,
+        effective_date=effective_date,
+    )
+    keys_path.write_text(json.dumps(keys_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    badges_payload = {
+        "schema_version": "1.0.0",
+        "default_effect": "deny",
+        "badges": DEFAULT_ROLES_BADGES,
+    }
+    badges_json_path.write_text(json.dumps(badges_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    badges_md_path.write_text(render_badges_markdown(DEFAULT_ROLES_BADGES, license_type), encoding="utf-8")
+
+    license_path.write_text(render_license_text(license_type, year, holder), encoding="utf-8")
+    tmpl = LICENSE_TEMPLATES[license_type]
+    license_meta = {
+        "license_type": license_type,
+        "spdx_id": tmpl["spdx_id"],
+        "copyright_year": year,
+        "rights_holder": holder,
+        "summary": tmpl["summary"],
+        "license_file_sha256": sha256_file(license_path),
+    }
+    license_meta_path.write_text(json.dumps(license_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    generated_files = [keys_path, badges_json_path, badges_md_path, license_path, license_meta_path]
+    manifest_lines = [f"{sha256_file(p)}  {p.name}" for p in generated_files]
+    manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+
+    return [*generated_files, manifest_path]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Expand Master Keys, Badges, Permissions, and License files.")
+    parser.add_argument("--out-dir", type=Path, default=Path("governance_expanded"), help="Output directory")
+    parser.add_argument("--owner", default="Robert Edward Evans", help="Principal owner name")
+    parser.add_argument("--entity", default="WK Precision Enterprise LLC", help="Associated entity name")
+    parser.add_argument("--primary-account", default="re1Lucky365", help="Primary GitHub account")
+    parser.add_argument("--mirror-account", default="adpsnake7-beep", help="Mirror GitHub account")
+    parser.add_argument(
+        "--key-fingerprint",
+        default="SHA256:UNSET-PUBLIC-FINGERPRINT-PLACEHOLDER",
+        help="Public key fingerprint identifier (non-secret)",
+    )
+    parser.add_argument(
+        "--license",
+        choices=sorted(LICENSE_TEMPLATES.keys()),
+        default="MIT",
+        help="License profile to generate",
+    )
+    parser.add_argument("--effective-date", default="2026-12-13", help="Effective date (YYYY-MM-DD)")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    written = expand_all(
+        out_dir=args.out_dir,
+        owner=args.owner,
+        entity=args.entity,
+        primary_account=args.primary_account,
+        mirror_account=args.mirror_account,
+        key_fingerprint=args.key_fingerprint,
+        license_type=args.license,
+        effective_date=args.effective_date,
+    )
+    for item in written:
+        print(f"Wrote {item}")
+
+
+if __name__ == "__main__":
+    main()
+4track.pypytest -v tests/test_master_auto_track.py
+import re
+
+
+def _parse_sha256_manifest(manifest_path: Path) -> dict[str, str]:
+    assert manifest_path.is_file(), f"Expected manifest at {manifest_path}"
+    entries: dict[str, str] = {}
+    pattern = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+    for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = pattern.match(line)
+        assert match is not None, f"Malformed manifest line: {raw_line!r}"
+        digest, filename = match.group(1).lower(), Path(match.group(2).strip()).name
+        entries[filename] = digest
+    return entries
+
+
+def test_master_manifest_sha256_integrity_and_tamper_detection(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = _locate_script(tmp_path, repo_root)
+    tracker = _load_tracker_module(script_path)
+
+    scan_root = tmp_path / "workspace"
+    out_dir = tmp_path / "out_manifest"
+    scan_root.mkdir(parents=True)
+
+    target_file = scan_root / "tracked.txt"
+    target_file.write_text("initial baseline\n", encoding="utf-8")
+
+    orig_file = tmp_path / "orig_tracked.txt"
+    orig_file.write_text("expected baseline\n", encoding="utf-8")
+    baseline_manifest = tmp_path / "baseline.sha256"
+    baseline_manifest.write_text(f"{tracker.sha256_file(orig_file)}  tracked.txt\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--root",
+            str(scan_root),
+            "--out-dir",
+            str(out_dir),
+            "--baseline",
+            str(baseline_manifest),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    expected_artifacts = ("master_records.jsonl", "drift_report.jsonl", "master_tracker.db")
+    recorded_hashes = _parse_sha256_manifest(out_dir / "MASTER_MANIFEST.sha256")
+    assert set(recorded_hashes.keys()) == set(expected_artifacts)
+
+    for name in expected_artifacts:
+        artifact_path = out_dir / name
+        assert artifact_path.is_file(), f"Missing artifact {artifact_path}"
+        actual_hash = tracker.sha256_file(artifact_path)
+        assert recorded_hashes[name] == actual_hash, f"Checksum mismatch for {name}"
+
+    # Tamper with drift_report.jsonl after execution and confirm manifest no longer matches
+    drift_path = out_dir / "drift_report.jsonl"
+    with drift_path.open("a", encoding="utf-8") as fh:
+        fh.write('{"tampered": true}\n')
+
+    tampered_hash = tracker.sha256_file(drift_path)
+    assert tampered_hash != recorded_hashes["drift_report.jsonl"]
+drift_report.jsonl
 [package]
 name = "candle-grad-example"
 version = "0.1.0"
