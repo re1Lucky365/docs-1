@@ -1,3 +1,7 @@
+chmod u+w SHA256SUMS.txt
+sha256sum docs/CLARK_FAMILY_TRIBUTE.md docs/ALLOCATIONS_SUMMARY.csv >> SHA256SUMS.txt
+make seal && make verify
+
 bing.com/search?q=For cash app investments and PayPal and Wells Fargo and acorns online banking &form=DEEPSH&shm=co&traffictype=searchharderbfpr&shmgid=D9927CEB8F5DF027FD8DAC75694A9078&mgidx=0&cpltsrchif=1&convid=85bec7fc-2517-4431-a855-762b99c3b3df&convsig=fhm9QeWJ%2FkcGk8Vh68dh9Reb2Z6Mr2oyw7uuJXmmdhw%3D&cw=321&ch=239&darkschemeovr=1&showselans=1&showonly=topv2w&iframeid=cplt_frame_4&turnindex=2&input=Text&anstype=mag&FORM2=ICSBOX&safesearch=strict&csic=1&forcethemeonce=1&ssp=1&cc=us&PC=SANSAAND
 https://www.bing.com/search?q=For%20cash%20app%20investments%20and%20PayPal%20and%20Wells%20Fargo%20and%20acorns%20online%20banking%20&form=DEEPSH&shm=co&traffictype=searchharderbfpr&shmgid=D9927CEB8F5DF027FD8DAC75694A9078&mgidx=0&cpltsrchif=1&convid=85bec7fc-2517-4431-a855-762b99c3b3df&convsig=fhm9QeWJ%2FkcGk8Vh68dh9Reb2Z6Mr2oyw7uuJXmmdhw%3D&cw=321&ch=239&darkschemeovr=1&showselans=1&showonly=topv2w&iframeid=cplt_frame_4&turnindex=2&input=Text&anstype=mag&FORM2=ICSBOX&safesearch=strict&csic=1&forcethemeonce=1&ssp=1&cc=us&PC=SANSAAND
 lg-twn.provenpixel.com/plp.php?sigd=0_0_0_0_0_320_694.68fd47.tgk9re&zoneid=8165&oadest=youtube.com&clickid=partner-983b8298-e279-4de7-9c98-59b3bf8fb920
