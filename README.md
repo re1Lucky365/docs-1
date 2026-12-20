@@ -1,3 +1,84 @@
+set -euo pipefail
+
+sudo chown -R adpbetty:adpbetty /var/lib/adpbetty-vault
+sudo cp systemd/adpbetty-seal.service systemd/adpbetty-seal.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now adpbetty-seal.timer
+
+systemd-analyze verify /etc/systemd/system/adpbetty-seal.service /etc/systemd/system/adpbetty-seal.timer
+systemctl list-timers --all adpbetty-seal.timer
+journalctl -u adpbetty-seal.service -n 20 --no-pager
+set -euo pipefail
+
+REPO_DIR="$(pwd)"
+VAULT_DIR="/var/lib/adpbetty-vault"
+BUNDLE_OUT="${VAULT_DIR}/adpbetty-one-way-vault-2026-12-19.bundle"
+MANIFEST_OUT="${VAULT_DIR}/adpbetty-one-way-vault-2026-12-19.sha256"
+FILES=(
+  "systemd/adpbetty-seal.service"
+  "systemd/adpbetty-seal.timer"
+  "src/adpbetty_seal.py"
+  "tests/test_adpbetty.py"
+)
+
+# 1. Verify tests and manifest (create bundle if inside a Git repo)
+pytest -v tests/test_adpbetty.py
+if git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$REPO_DIR" bundle create "$BUNDLE_OUT" --all
+  (cd "$REPO_DIR" && sha256sum "${FILES[@]}" > "$MANIFEST_OUT" && sha256sum "$BUNDLE_OUT" >> "$MANIFEST_OUT")
+else
+  (cd "$REPO_DIR" && sha256sum "${FILES[@]}" > "$MANIFEST_OUT")
+fi
+sha256sum -c "$MANIFEST_OUT"
+sha256sum -c "${VAULT_DIR}/LEDGER.sha256"
+
+# 2. Install units, fix vault ownership, and start the scheduled verifier
+sudo chown -R adpbetty:adpbetty "$VAULT_DIR"
+sudo cp systemd/adpbetty-seal.service systemd/adpbetty-seal.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now adpbetty-seal.timer
+
+# 3. Verify unit syntax, schedule, and initial run
+systemd-analyze verify /etc/systemd/system/adpbetty-seal.service /etc/systemd/system/adpbetty-seal.timer
+systemctl list-timers --all adpbetty-seal.timer
+journalctl -u adpbetty-seal.service -n 20 --no-pager
+Confirm everything 
+seal.py
+2026-12-1
+adpbetty.py
+no
+set -euo pipefail
+
+REPO_DIR="$(pwd)"
+VAULT_DIR="/var/lib/adpbetty-vault"
+BUNDLE_OUT="${VAULT_DIR}/adpbetty-one-way-vault-2026-12-19.bundle"
+MANIFEST_OUT="${VAULT_DIR}/adpbetty-one-way-vault-2026-12-19.sha256"
+FILES=(
+  "systemd/adpbetty-seal.service"
+  "systemd/adpbetty-seal.timer"
+  "src/adpbetty_seal.py"
+  "tests/test_adpbetty.py"
+)
+
+pytest -v tests/test_adpbetty.py
+if git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$REPO_DIR" bundle create "$BUNDLE_OUT" --all
+  (cd "$REPO_DIR" && sha256sum "${FILES[@]}" > "$MANIFEST_OUT" && sha256sum "$BUNDLE_OUT" >> "$MANIFEST_OUT")
+else
+  (cd "$REPO_DIR" && sha256sum "${FILES[@]}" > "$MANIFEST_OUT")
+fi
+sha256sum -c "$MANIFEST_OUT"
+sha256sum -c "${VAULT_DIR}/LEDGER.sha256"
+
+sudo chown -R adpbetty:adpbetty "$VAULT_DIR"
+sudo cp systemd/adpbetty-seal.service systemd/adpbetty-seal.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now adpbetty-seal.timer
+
+systemd-analyze verify /etc/systemd/system/adpbetty-seal.service /etc/systemd/system/adpbetty-seal.timer
+systemctl list-timers --all adpbetty-seal.timer
+journalctl -u adpbetty-seal.service -n 20 --no-pager
+
 chmod u+w SHA256SUMS.txt
 sha256sum docs/CLARK_FAMILY_TRIBUTE.md docs/ALLOCATIONS_SUMMARY.csv >> SHA256SUMS.txt
 make seal && make verify
